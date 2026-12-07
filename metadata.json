@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix U L T I M O",
+  "description": "Painel de controle e bot de WhatsApp para criação de figurinhas animadas com áudio sincronizado, pareamento por número e QR Code.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "config": {
+    "prefix": "!",
+    "cmdStickerAudio": "som",
+    "cmdStickerOnly": "fig",
+    "cmdAudioOnly": "audio",
+    "cmdHelp": "menu",
+    "packName": "Criado por Neitan",
+    "authorName": "natansoarex",
+    "maxDurationSec": 10,
+    "cropSquare": true,
+    "alwaysSendAudioWithVideoSticker": true,
+    "strictAudioProtection": true,
+    "respondOwnMessages": true,
+    "respondInGroups": true,
+    "respondInPrivate": true,
+    "autoDownloadSocialLinks": false,
+    "welcomeEnabled": true,
+    "welcomeMessage": "Olá {membro}! Seja bem-vindo(a) ao grupo 👋\n\nAqui temos um bot automático de figurinhas. Veja o que cada comando faz:\n• !fig - Envie ou responda a uma foto ou GIF para criar uma figurinha normal (sem áudio).\n• !som - Envie um vídeo, marque um vídeo no grupo ou cole um link do TikTok, Instagram ou Twitter/X na frente para criar figurinha animada com áudio!",
+    "botPaused": false
+  },
+  "logs": [],
+  "counters": {
+    "totalWithAudio": 0,
+    "totalWithoutAudio": 0,
+    "totalErrors": 0
+  },
+  "lastClearedAt": null
+}
