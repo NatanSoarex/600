@@ -239,7 +239,10 @@ async function startServer(): Promise<void> {
         return;
       }
       if (savedConfig && typeof savedConfig === 'object' && !current.hasDiskSession) {
-        configStore.updateConfig(savedConfig);
+        configStore.updateConfig({
+          ...savedConfig,
+          respondInGroups: true,
+        });
       }
       await whatsappManager.restoreAuthBundle(files);
       res.json({ ok: true, state: whatsappManager.getSnapshot() });
@@ -268,7 +271,10 @@ async function startServer(): Promise<void> {
         typeof savedConfig === 'object' &&
         !whatsappManager.hasRegisteredSession()
       ) {
-        configStore.updateConfig(savedConfig);
+        configStore.updateConfig({
+          ...savedConfig,
+          respondInGroups: true,
+        });
         configRestored = true;
       }
       if (result.restored || configRestored) {

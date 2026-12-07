@@ -7,9 +7,16 @@ import makeWASocket, {
   downloadMediaMessage,
   encodeBase64EncodedStringForUpload,
   fetchLatestWaWebVersion,
+  generateMessageIDV2,
   generateWAMessageFromContent,
   getBinaryNodeChild,
   getBinaryNodeChildren,
+  getContentType,
+  isHostedLidUser,
+  isHostedPnUser,
+  isLidUser,
+  isPnUser,
+  jidDecode,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
   prepareWAMessageMedia,
@@ -205,6 +212,7 @@ export async function relayWithAckAndTimeout(
   timeoutMs: number,
   timeoutErrorMessage: string,
   onSlowCommitWarn?: () => void,
+  useCachedGroupMetadata = true,
 ): Promise<RelayAckGuardResult> {
   const wsEmitter = (sock as unknown as {
     ws?: {
@@ -239,7 +247,10 @@ export async function relayWithAckAndTimeout(
   let timer: NodeJS.Timeout | null = null;
   let timedOut = false;
 
-  const relayPromise = sock.relayMessage(jid, content, { messageId });
+  const relayPromise = sock.relayMessage(jid, content, {
+    messageId,
+    useCachedGroupMetadata,
+  });
   relayPromise.catch(() => {});
 
   try {
@@ -474,15 +485,74 @@ export function extractTextFromMessage(content: proto.IMessage | null): string {
     content.templateButtonReplyMessage?.selectedDisplayText ||
     content.listResponseMessage?.title ||
     content.listResponseMessage?.singleSelectReply?.selectedRowId ||
+    content.interactiveResponseMessage?.body?.text ||
     ''
   ).trim();
 }
 
 export function stripLeadingMentions(text: string, prefix?: string): string {
-  const normalized = text.replace(/[\u200B-\u200D\uFEFF\u200E\u200F]/g, '').trim();
+  const normalized = text
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '')
+    .replace(/\u00A0/g, ' ')
+    .trim();
   if (!normalized) return '';
   if (prefix && normalized.startsWith(prefix)) return normalized;
   return normalized.replace(/^(?:@[^\s!/.:,]+[:,\s]*)+/, '').trim();
+}
+
+export function extractGroupLidPnPairs(
+  participants?: Array<{ id?: string; phoneNumber?: string; lid?: string }> | null,
+): Array<{ lid: string; pn: string }> {
+  if (!Array.isArray(participants) || participants.length === 0) return [];
+  const seen = new Set<string>();
+  const pairs: Array<{ lid: string; pn: string }> = [];
+  for (const member of participants) {
+    if (!member) continue;
+    const idNorm = safeNormalizeJid(member.id);
+    const pnNorm = safeNormalizeJid(member.phoneNumber);
+    const lidNorm = safeNormalizeJid(member.lid);
+
+    let lid: string | null = null;
+    let pn: string | null = null;
+    if (idNorm && (isLidUser(idNorm) || isHostedLidUser(idNorm)) && pnNorm && (isPnUser(pnNorm) || isHostedPnUser(pnNorm))) {
+      lid = idNorm;
+      pn = pnNorm;
+    } else if (idNorm && (isPnUser(idNorm) || isHostedPnUser(idNorm)) && lidNorm && (isLidUser(lidNorm) || isHostedLidUser(lidNorm))) {
+      lid = lidNorm;
+      pn = idNorm;
+    } else if (lidNorm && pnNorm && (isLidUser(lidNorm) || isHostedLidUser(lidNorm)) && (isPnUser(pnNorm) || isHostedPnUser(pnNorm))) {
+      lid = lidNorm;
+      pn = pnNorm;
+    }
+    if (!lid || !pn) continue;
+    const dedupeKey = `${lid}|${pn}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    pairs.push({ lid, pn });
+  }
+  return pairs;
+}
+
+export function buildSafeQuotedMessage(msg?: WAMessage): WAMessage | undefined {
+  if (!msg?.key?.id || !msg.message) return undefined;
+  const unwrapped = unwrapMessage(msg.message);
+  if (!unwrapped || !getContentType(unwrapped)) return undefined;
+  return {
+    ...msg,
+    message: unwrapped,
+  };
+}
+
+export function resolveGroupUserJid(
+  sock: Pick<WASocket, 'user'>,
+  meta?: Pick<GroupMetadata, 'addressingMode'> | null,
+): string {
+  const meId = normalizeJidSafe(sock.user?.id) || sock.user?.id || '';
+  const meLid = normalizeJidSafe((sock.user as { lid?: string } | undefined)?.lid);
+  if (meta?.addressingMode === 'lid' && meLid) {
+    return meLid;
+  }
+  return meId;
 }
 
 export function formatPhoneFromJid(jid?: string | null): string | null {
@@ -1500,11 +1570,18 @@ class WhatsAppBotManager extends EventEmitter {
             job.lastReactTs = senderTimestampMs;
           }
           try {
+            const groupMeta = isGroup ? this.groupMetadataCache.get(jid)?.meta : undefined;
+            const ephemeralExpiration =
+              isGroup && groupMeta?.ephemeralDuration && groupMeta.ephemeralDuration > 0
+                ? groupMeta.ephemeralDuration
+                : undefined;
             const r = await this.enqueueGroupSend(jid, () =>
               withTimeout(
-                targetSock.sendMessage(jid, {
-                  react: { text: emoji, key: msgKey, senderTimestampMs },
-                }),
+                targetSock.sendMessage(
+                  jid,
+                  { react: { text: emoji, key: msgKey, senderTimestampMs } },
+                  ephemeralExpiration ? { ephemeralExpiration } : undefined,
+                ),
                 reactTimeoutMs,
                 'react timeout',
               ),
@@ -1590,40 +1667,293 @@ class WhatsAppBotManager extends EventEmitter {
     void this.startSocket({ mode: 'resume' });
   }
 
+  private syncGroupMetadataAndMappings(
+    sock: WASocket | null,
+    meta?: GroupMetadata | null,
+  ): void {
+    if (!meta?.id) return;
+    this.groupMetadataCache.set(meta.id, { meta, fetchedAt: Date.now() });
+    if (this.groupMetadataCache.size > 100) {
+      const oldestKey = this.groupMetadataCache.keys().next().value;
+      if (oldestKey) this.groupMetadataCache.delete(oldestKey);
+    }
+
+    const pairs = extractGroupLidPnPairs(meta.participants);
+    if (pairs.length > 0 && sock?.signalRepository?.lidMapping?.storeLIDPNMappings) {
+      void sock.signalRepository.lidMapping.storeLIDPNMappings(pairs).catch(() => {});
+    }
+  }
+
+  private async prewarmParticipatingGroups(sock: WASocket, myGen: number): Promise<void> {
+    if (
+      myGen !== this.generation ||
+      this.sock !== sock ||
+      this.isIntentionalClose ||
+      typeof sock.groupFetchAllParticipating !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const allGroups = await withTimeout(
+        sock.groupFetchAllParticipating(),
+        15_000,
+        'groupFetchAllParticipating timeout',
+      );
+      if (myGen !== this.generation || this.sock !== sock || this.isIntentionalClose || !allGroups) {
+        return;
+      }
+      for (const meta of Object.values(allGroups)) {
+        if (meta?.id && Array.isArray(meta.participants)) {
+          this.syncGroupMetadataAndMappings(sock, meta);
+        }
+      }
+    } catch {
+      // Non-fatal: groups will still be fetched on demand
+    }
+  }
+
   private async getOrFetchGroupMetadata(
     sock: WASocket | null,
     jid: string,
+    forceRefresh = false,
   ): Promise<GroupMetadata | undefined> {
     if (!jid.endsWith('@g.us')) return undefined;
     const cached = this.groupMetadataCache.get(jid);
-    if (cached && Date.now() - cached.fetchedAt < GROUP_CACHE_TTL_MS) {
+    if (!forceRefresh && cached && Date.now() - cached.fetchedAt < GROUP_CACHE_TTL_MS) {
       return cached.meta;
     }
-    if (!sock) return undefined;
+    if (!sock) return cached?.meta;
 
-    const existing = this.groupMetadataInFlight.get(jid);
-    if (existing) return existing;
+    if (!forceRefresh) {
+      const existing = this.groupMetadataInFlight.get(jid);
+      if (existing) return existing;
+    }
 
-    const fetchPromise = (async () => {
+    let fetchPromise: Promise<GroupMetadata | undefined> | null = null;
+    fetchPromise = (async () => {
       try {
         const meta = await withTimeout(sock.groupMetadata(jid), 10_000, 'groupMetadata timeout');
         if (meta) {
-          this.groupMetadataCache.set(jid, { meta, fetchedAt: Date.now() });
-          if (this.groupMetadataCache.size > 100) {
-            const oldestKey = this.groupMetadataCache.keys().next().value;
-            if (oldestKey) this.groupMetadataCache.delete(oldestKey);
-          }
+          this.syncGroupMetadataAndMappings(sock, meta);
         }
         return meta;
       } catch {
         return cached?.meta;
       } finally {
-        this.groupMetadataInFlight.delete(jid);
+        if (fetchPromise && this.groupMetadataInFlight.get(jid) === fetchPromise) {
+          this.groupMetadataInFlight.delete(jid);
+        }
       }
     })();
 
     this.groupMetadataInFlight.set(jid, fetchPromise);
     return fetchPromise;
+  }
+
+  private isGroupRetryableSendError(err: unknown): boolean {
+    if (this.isSocketConnectionError(err)) return false;
+    const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+    return (
+      msg.includes('all encryptions failed') ||
+      msg.includes('sender key') ||
+      msg.includes('sender-key') ||
+      msg.includes('session') ||
+      msg.includes('smax') ||
+      msg.includes('479') ||
+      msg.includes('400') ||
+      msg.includes('404') ||
+      msg.includes('bad-request') ||
+      msg.includes('item-not-found') ||
+      msg.includes('not-acceptable') ||
+      msg.includes('recusou a entrega') ||
+      msg.includes('prekey') ||
+      msg.includes('timeout') ||
+      msg.includes('tempo esgotado')
+    );
+  }
+
+  private async prepareGroupSessionsSafely(
+    sock: WASocket,
+    jid: string,
+    meta?: GroupMetadata,
+  ): Promise<void> {
+    if (!jid.endsWith('@g.us') || !meta?.participants?.length) return;
+    const participantIds = meta.participants.map((p) => p.id).filter(Boolean);
+    if (participantIds.length === 0) return;
+
+    // Evict stale device cache for these participants before querying fresh devices
+    for (const pid of participantIds) {
+      try {
+        const decoded = jidDecode(pid);
+        if (decoded?.user) {
+          this.userDevicesCache.del(decoded.user);
+        }
+      } catch {
+        // ignore decode error
+      }
+    }
+
+    if (typeof sock.getUSyncDevices !== 'function' || typeof sock.assertSessions !== 'function') {
+      return;
+    }
+
+    let devices: Array<{ jid: string; device?: number }> = [];
+    try {
+      devices = await withTimeout(
+        sock.getUSyncDevices(participantIds, false, false),
+        12_000,
+        'group USync timeout',
+      );
+    } catch {
+      return;
+    }
+
+    const meId = normalizeJidSafe(sock.user?.id);
+    const meLid = normalizeJidSafe((sock.user as { lid?: string } | undefined)?.lid);
+    const targetDeviceJids = Array.from(
+      new Set(
+        devices
+          .filter(
+            (d) =>
+              Boolean(d?.jid) &&
+              d.device !== 99 &&
+              !isHostedLidUser(d.jid) &&
+              !isHostedPnUser(d.jid) &&
+              d.jid !== sock.user?.id &&
+              d.jid !== (sock.user as { lid?: string } | undefined)?.lid &&
+              normalizeJidSafe(d.jid) !== meId &&
+              (!meLid || normalizeJidSafe(d.jid) !== meLid),
+          )
+          .map((d) => d.jid),
+      ),
+    );
+
+    if (targetDeviceJids.length === 0) return;
+
+    const unreachableDevices: Record<string, boolean> = {};
+    const CHUNK_SIZE = 15;
+    for (let i = 0; i < targetDeviceJids.length; i += CHUNK_SIZE) {
+      if (this.sock !== sock || this.isIntentionalClose || this.isTransportClosed(sock)) {
+        return;
+      }
+      const chunk = targetDeviceJids.slice(i, i + CHUNK_SIZE);
+      try {
+        await withTimeout(sock.assertSessions(chunk, false), 8_000, 'assertSessions batch timeout');
+      } catch {
+        // Isolate the exact dead/invalid device(s) inside this chunk so valid group members still receive
+        for (const deviceJid of chunk) {
+          try {
+            const valid = await sock.signalRepository?.validateSession?.(deviceJid);
+            if (valid?.exists) continue;
+            await withTimeout(sock.assertSessions([deviceJid], false), 4_000, 'assertSessions single timeout');
+          } catch {
+            unreachableDevices[deviceJid] = true;
+          }
+        }
+      }
+    }
+
+    if (Object.keys(unreachableDevices).length > 0 && sock.authState?.keys) {
+      try {
+        const existingMem = await sock.authState.keys.get('sender-key-memory', [jid]);
+        const mergedMem = {
+          ...(existingMem[jid] || {}),
+          ...unreachableDevices,
+        };
+        await sock.authState.keys.set({ 'sender-key-memory': { [jid]: mergedMem } });
+      } catch {
+        // ignore sender-key-memory update error
+      }
+    }
+  }
+
+  private async healGroupSendState(
+    sock: WASocket,
+    jid: string,
+    err: unknown,
+  ): Promise<GroupMetadata | undefined> {
+    if (!jid.endsWith('@g.us') || this.sock !== sock || this.isIntentionalClose || this.isTransportClosed(sock)) {
+      return undefined;
+    }
+
+    this.groupMetadataCache.delete(jid);
+    const freshMeta = await this.getOrFetchGroupMetadata(sock, jid, true);
+
+    if (sock.authState?.keys) {
+      try {
+        await sock.authState.keys.set({ 'sender-key-memory': { [jid]: null } });
+      } catch {
+        // ignore sender-key-memory reset error
+      }
+
+      if (this.isGroupRetryableSendError(err) && sock.signalRepository) {
+        const ownKeyDeletes: Record<string, null> = {};
+        for (const selfJid of [sock.user?.id, (sock.user as { lid?: string } | undefined)?.lid]) {
+          if (!selfJid) continue;
+          try {
+            const addr = sock.signalRepository.jidToSignalProtocolAddress(selfJid);
+            if (addr) {
+              ownKeyDeletes[`${jid}::${addr}`] = null;
+            }
+          } catch {
+            // ignore address formatting error
+          }
+        }
+        if (Object.keys(ownKeyDeletes).length > 0) {
+          try {
+            await sock.authState.keys.set({ 'sender-key': ownKeyDeletes });
+          } catch {
+            // ignore sender-key delete error
+          }
+        }
+      }
+    }
+
+    await this.prepareGroupSessionsSafely(sock, jid, freshMeta);
+    return freshMeta;
+  }
+
+  private async sendWithGroupRecovery<T>(
+    sock: WASocket,
+    jid: string,
+    runner: (opts: {
+      userJid: string;
+      ephemeralExpiration?: number;
+      useCachedGroupMetadata: boolean;
+      attempt: number;
+    }) => Promise<T>,
+  ): Promise<T> {
+    const isGroup = jid.endsWith('@g.us');
+    let groupMeta = isGroup ? await this.getOrFetchGroupMetadata(sock, jid) : undefined;
+    const toOpts = (meta: GroupMetadata | undefined, useCachedGroupMetadata: boolean, attempt: number) => ({
+      userJid: isGroup ? resolveGroupUserJid(sock, meta) : sock.user?.id || '',
+      ephemeralExpiration:
+        isGroup && meta?.ephemeralDuration && meta.ephemeralDuration > 0
+          ? meta.ephemeralDuration
+          : undefined,
+      useCachedGroupMetadata,
+      attempt,
+    });
+
+    try {
+      return await runner(toOpts(groupMeta, true, 0));
+    } catch (err) {
+      if (
+        !isGroup ||
+        this.isIntentionalClose ||
+        this.sock !== sock ||
+        this.isTransportClosed(sock) ||
+        this.isSocketConnectionError(err)
+      ) {
+        throw err;
+      }
+
+      const healedMeta = await this.healGroupSendState(sock, jid, err);
+      if (healedMeta) {
+        groupMeta = healedMeta;
+      }
+      return await runner(toOpts(groupMeta, false, 1));
+    }
   }
 
   private clearReconnectTimer(): void {
@@ -2784,9 +3114,10 @@ class WhatsAppBotManager extends EventEmitter {
           this.cachedHasDiskSession = true;
           this.emitUpdate();
           this.drainWaitingQueue(sock, myGen);
-          // Pre-warm media_conn and verify pre-key pool completeness after partial restores
+          // Pre-warm media_conn, verify pre-key pool completeness, and sync participating group PN/LID mappings
           void this.getMediaConnSafe(sock, false).catch(() => undefined);
           void this.ensurePreKeyIntegrityOnConnect(sock, myGen);
+          void this.prewarmParticipatingGroups(sock, myGen);
           // Flush latest auth creds to disk before notifying UI backup sync
           void this.queueSaveCreds(myGen, () => saveCreds()).then(() => {
             if (myGen === this.generation && !this.isIntentionalClose && this.status === 'connected') {
@@ -3214,11 +3545,7 @@ class WhatsAppBotManager extends EventEmitter {
         this.lastSocketActivityAt = Date.now();
         for (const group of groups) {
           if (group?.id && Array.isArray(group.participants) && group.participants.length > 0) {
-            this.groupMetadataCache.set(group.id, { meta: group, fetchedAt: Date.now() });
-            if (this.groupMetadataCache.size > 100) {
-              const oldestKey = this.groupMetadataCache.keys().next().value;
-              if (oldestKey) this.groupMetadataCache.delete(oldestKey);
-            }
+            this.syncGroupMetadataAndMappings(sock, group);
           }
         }
       });
@@ -3230,11 +3557,7 @@ class WhatsAppBotManager extends EventEmitter {
           if (!update.id) continue;
           const maybeFullMeta = update as GroupMetadata;
           if (Array.isArray(maybeFullMeta.participants) && maybeFullMeta.participants.length > 0) {
-            this.groupMetadataCache.set(update.id, { meta: maybeFullMeta, fetchedAt: Date.now() });
-            if (this.groupMetadataCache.size > 100) {
-              const oldestKey = this.groupMetadataCache.keys().next().value;
-              if (oldestKey) this.groupMetadataCache.delete(oldestKey);
-            }
+            this.syncGroupMetadataAndMappings(sock, maybeFullMeta);
           } else {
             this.groupMetadataCache.delete(update.id);
           }
@@ -3811,13 +4134,8 @@ class WhatsAppBotManager extends EventEmitter {
     let groupSubject = 'nosso grupo';
     let metaParticipants: GroupMetadata['participants'] | undefined;
     try {
-      const meta = await withTimeout(sock.groupMetadata(groupJid), 10_000, 'groupMetadata timeout');
+      const meta = await this.getOrFetchGroupMetadata(sock, groupJid);
       if (meta) {
-        this.groupMetadataCache.set(groupJid, { meta, fetchedAt: Date.now() });
-        if (this.groupMetadataCache.size > 100) {
-          const oldestKey = this.groupMetadataCache.keys().next().value;
-          if (oldestKey) this.groupMetadataCache.delete(oldestKey);
-        }
         if (meta.subject) {
           groupSubject = meta.subject;
         }
@@ -3864,14 +4182,24 @@ class WhatsAppBotManager extends EventEmitter {
       .replace(/\{cmdMenu\}/gi, `${p}${config.cmdHelp}`);
 
     try {
-      const sent = await this.enqueueGroupSend(groupJid, () =>
-        withTimeout(
-          sock.sendMessage(groupJid, {
-            text: body,
-            mentions: mentionJids,
-          }),
-          SEND_MESSAGE_TIMEOUT_MS,
-          'welcome send timeout',
+      const sent = await this.sendWithGroupRecovery(sock, groupJid, (opts) =>
+        this.enqueueGroupSend(groupJid, () =>
+          withTimeout(
+            sock.sendMessage(
+              groupJid,
+              {
+                text: body,
+                mentions: mentionJids,
+              },
+              {
+                ephemeralExpiration: opts.ephemeralExpiration,
+                useCachedGroupMetadata: opts.useCachedGroupMetadata,
+                ...(opts.userJid ? ({ userJid: opts.userJid } as Record<string, unknown>) : {}),
+              },
+            ),
+            SEND_MESSAGE_TIMEOUT_MS,
+            'welcome send timeout',
+          ),
         ),
       );
       this.rememberBotMessage(sent?.key.id, sent?.message, sent?.key);
@@ -3902,30 +4230,56 @@ class WhatsAppBotManager extends EventEmitter {
     text: string,
     quoted?: WAMessage,
   ): Promise<void> {
+    const safeQuoted = buildSafeQuotedMessage(quoted);
+    let lastErr: unknown = null;
+
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const sent = await this.enqueueGroupSend(jid, () =>
-          withTimeout(
-            sock.sendMessage(jid, { text }, quoted ? { quoted } : undefined),
-            SEND_MESSAGE_TIMEOUT_MS,
-            'send text timeout',
+        const sent = await this.sendWithGroupRecovery(sock, jid, (opts) =>
+          this.enqueueGroupSend(jid, () =>
+            withTimeout(
+              sock.sendMessage(jid, { text }, {
+                ...(safeQuoted ? { quoted: safeQuoted } : {}),
+                ephemeralExpiration: opts.ephemeralExpiration,
+                useCachedGroupMetadata: opts.useCachedGroupMetadata,
+                ...(opts.userJid ? ({ userJid: opts.userJid } as Record<string, unknown>) : {}),
+              }),
+              SEND_MESSAGE_TIMEOUT_MS,
+              'send text timeout',
+            ),
           ),
         );
         this.markSendSuccess();
         this.rememberBotMessage(sent?.key.id, sent?.message, sent?.key);
         return;
       } catch (err) {
+        lastErr = err;
         if (this.isTransportClosed(sock) || this.isSocketConnectionError(err)) {
           this.recoverDeadSocket(sock);
           return;
         }
-        if (attempt === 1) {
-          this.recordSendTimeout(sock, err);
-          console.warn('[FigZap] Falha ao enviar resposta de texto:', err);
-          return;
+        if (attempt < 1) {
+          await new Promise((r) => setTimeout(r, 400));
         }
-        await new Promise((r) => setTimeout(r, 400));
       }
+    }
+
+    if (lastErr) {
+      this.recordSendTimeout(sock, lastErr);
+      const rawErr = lastErr instanceof Error ? lastErr.message : String(lastErr);
+      const cachedMeta = jid.endsWith('@g.us') ? this.groupMetadataCache.get(jid)?.meta : undefined;
+      const sourceLabel = formatDiagnosticSourceLabel(
+        jid,
+        quoted?.key?.participantAlt || quoted?.key?.participant || quoted?.participant,
+        cachedMeta?.subject,
+      );
+      this.recordDiagnostic(
+        'error',
+        'send',
+        `Falha ao responder em ${sourceLabel}.`,
+        rawErr.slice(0, 180),
+      );
+      console.warn('[FigZap] Falha ao enviar resposta de texto:', lastErr);
     }
   }
 
@@ -3943,7 +4297,7 @@ class WhatsAppBotManager extends EventEmitter {
       cleaned
         .slice(usedPrefix.length)
         .trim()
-        .split(/[\s:]+|(?=https?:\/\/)/i)[0]
+        .split(/[\s:@]+|(?=https?:\/\/)/i)[0]
         ?.toLowerCase() || '';
     if (!rawCmd) return null;
 
@@ -4032,6 +4386,10 @@ class WhatsAppBotManager extends EventEmitter {
     console.log(
       `[FigZap] Comando recebido: "${matchedCmd}" (${isGroup ? 'grupo' : 'privado'}, fromMe=${Boolean(msg.key.fromMe)})`,
     );
+
+    if (isGroup) {
+      void this.getOrFetchGroupMetadata(sock, jid);
+    }
 
     // Check if the command message also includes a TikTok, Instagram or Twitter/X link
     const directUrl = extractUrlFromText(text);
@@ -4301,25 +4659,9 @@ class WhatsAppBotManager extends EventEmitter {
         try {
           job.reactFinished = true;
           void this.queueMessageReaction(job.sock, job.jid, job.msg.key, '❌', job, false);
-          const errReply = await this.enqueueGroupSend(job.jid, () =>
-            withTimeout(
-              job.sock.sendMessage(
-                job.jid,
-                { text: 'Não foi possível.' },
-                { quoted: job.msg },
-              ),
-              12_000,
-              'reply timeout',
-            ),
-          );
-          this.rememberBotMessage(errReply?.key.id, errReply?.message, errReply?.key);
-          this.markSendSuccess();
-        } catch (notifyErr) {
-          if (this.isTransportClosed(job.sock) || this.isSocketConnectionError(notifyErr)) {
-            this.recoverDeadSocket(job.sock);
-          } else {
-            this.recordSendTimeout(job.sock, notifyErr);
-          }
+          await this.sendTextWithRetry(job.sock, job.jid, 'Não foi possível.', job.msg);
+        } catch {
+          // handled inside sendTextWithRetry
         }
         if (this.isTransportClosed(job.sock)) {
           this.recoverDeadSocket(job.sock);
@@ -4372,7 +4714,14 @@ class WhatsAppBotManager extends EventEmitter {
 
     // Defer ⏳ reaction slightly so fast commands skip reaction relayMessage contention
     // while slower video/social jobs still give immediate feedback
-    const progressDelayMs = mediaType === 'image' || mediaType === 'sticker' ? 700 : 350;
+    const isGroupChat = jid.endsWith('@g.us');
+    const progressDelayMs = isGroupChat
+      ? mediaType === 'image' || mediaType === 'sticker'
+        ? 950
+        : 500
+      : mediaType === 'image' || mediaType === 'sticker'
+        ? 700
+        : 350;
     let pendingProgressTimer: NodeJS.Timeout | null = setTimeout(() => {
       pendingProgressTimer = null;
       if (job.reactFinished || signal.aborted || this.isIntentionalClose || this.sock !== sock) {
@@ -4416,15 +4765,23 @@ class WhatsAppBotManager extends EventEmitter {
           };
           const audioBuf = await this.downloadWhatsappMediaWithRetry(sock, audioOnlyMsg, signal);
           if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
-          const sentAudio = await this.enqueueGroupSend(jid, () =>
-            withTimeout(
-              sock.sendMessage(
-                jid,
-                { audio: audioBuf, mimetype: 'audio/ogg; codecs=opus', ptt: false },
-                { quoted: msg },
+          const safeQuoted = buildSafeQuotedMessage(msg);
+          const sentAudio = await this.sendWithGroupRecovery(sock, jid, (opts) =>
+            this.enqueueGroupSend(jid, () =>
+              withTimeout(
+                sock.sendMessage(
+                  jid,
+                  { audio: audioBuf, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+                  {
+                    ...(safeQuoted ? { quoted: safeQuoted } : {}),
+                    ephemeralExpiration: opts.ephemeralExpiration,
+                    useCachedGroupMetadata: opts.useCachedGroupMetadata,
+                    ...(opts.userJid ? ({ userJid: opts.userJid } as Record<string, unknown>) : {}),
+                  },
+                ),
+                SEND_MESSAGE_TIMEOUT_MS,
+                'Tempo esgotado ao enviar áudio pelo WhatsApp.',
               ),
-              SEND_MESSAGE_TIMEOUT_MS,
-              'Tempo esgotado ao enviar áudio pelo WhatsApp.',
             ),
           );
           this.markSendSuccess();
@@ -4582,15 +4939,23 @@ class WhatsAppBotManager extends EventEmitter {
         }
         const audRes = await extractAudioOnly(consumeMediaBuffer(), ext, 60, signal);
         if (signal.aborted || this.isIntentionalClose || this.sock !== sock) return;
-        const sentAudio = await this.enqueueGroupSend(jid, () =>
-          withTimeout(
-            sock.sendMessage(
-              jid,
-              { audio: audRes.oggBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
-              { quoted: msg },
+        const safeQuoted = buildSafeQuotedMessage(msg);
+        const sentAudio = await this.sendWithGroupRecovery(sock, jid, (opts) =>
+          this.enqueueGroupSend(jid, () =>
+            withTimeout(
+              sock.sendMessage(
+                jid,
+                { audio: audRes.oggBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: false },
+                {
+                  ...(safeQuoted ? { quoted: safeQuoted } : {}),
+                  ephemeralExpiration: opts.ephemeralExpiration,
+                  useCachedGroupMetadata: opts.useCachedGroupMetadata,
+                  ...(opts.userJid ? ({ userJid: opts.userJid } as Record<string, unknown>) : {}),
+                },
+              ),
+              SEND_MESSAGE_TIMEOUT_MS,
+              'Tempo esgotado ao enviar o áudio pelo WhatsApp.',
             ),
-            SEND_MESSAGE_TIMEOUT_MS,
-            'Tempo esgotado ao enviar o áudio pelo WhatsApp.',
           ),
         );
         this.markSendSuccess();
@@ -4832,25 +5197,9 @@ class WhatsAppBotManager extends EventEmitter {
         job.reactFinished = true;
         cancelPendingProgress();
         void this.queueMessageReaction(sock, jid, msg.key, '❌', job, false);
-        const errReply = await this.enqueueGroupSend(jid, () =>
-          withTimeout(
-            sock.sendMessage(
-              jid,
-              { text: friendlyMsg || 'Não foi possível.' },
-              { quoted: msg },
-            ),
-            15_000,
-            'error reply timeout',
-          ),
-        );
-        this.rememberBotMessage(errReply?.key.id, errReply?.message, errReply?.key);
-        this.markSendSuccess();
-      } catch (notifyErr) {
-        if (this.isTransportClosed(sock) || this.isSocketConnectionError(notifyErr)) {
-          this.recoverDeadSocket(sock);
-        } else {
-          this.recordSendTimeout(sock, notifyErr);
-        }
+        await this.sendTextWithRetry(sock, jid, friendlyMsg || 'Não foi possível.', msg);
+      } catch {
+        // handled inside sendTextWithRetry
       }
 
       const logErrorSummary = rawError.split('\n')[0].trim().slice(0, 180) || friendlyMsg;
@@ -5315,44 +5664,53 @@ class WhatsAppBotManager extends EventEmitter {
       throw new Error('Falha ao preparar a imagem WebP da figurinha.');
     }
 
-    const waMsg = generateWAMessageFromContent(jid, prepared, {
-      userJid: sock.user.id,
-      quoted: quotedMsg,
+    const safeQuoted = buildSafeQuotedMessage(quotedMsg);
+    const selfId = sock.user.id;
+    const sentKey = await this.sendWithGroupRecovery(sock, jid, async (opts) => {
+      const waMsg = generateWAMessageFromContent(jid, prepared, {
+        userJid: opts.userJid || selfId,
+        quoted: safeQuoted,
+        ephemeralExpiration: opts.ephemeralExpiration,
+        messageId: generateMessageIDV2(selfId),
+      });
+      if (!waMsg.message?.stickerMessage || !waMsg.key?.id) {
+        throw new Error('Falha ao montar a mensagem da figurinha.');
+      }
+
+      waMsg.message.stickerMessage.isAnimated = isAnimated;
+      waMsg.message.stickerMessage.width = 512;
+      waMsg.message.stickerMessage.height = 512;
+      waMsg.message.stickerMessage.stickerSentTs = Date.now();
+      waMsg.message.stickerMessage.isAvatar = false;
+      waMsg.message.stickerMessage.isAiSticker = false;
+      waMsg.message.stickerMessage.isLottie = false;
+
+      this.rememberBotMessage(waMsg.key.id, waMsg.message);
+      await this.enqueueGroupSend(jid, () =>
+        relayWithAckAndTimeout(
+          sock,
+          jid,
+          waMsg.message!,
+          waMsg.key.id!,
+          SEND_MESSAGE_TIMEOUT_MS,
+          'Tempo esgotado ao enviar a figurinha pelo WhatsApp.',
+          () => {
+            this.recordDiagnostic(
+              'warn',
+              'send',
+              'Figurinha entregue ao WhatsApp com lentidão ao salvar chaves locais.',
+            );
+          },
+          opts.useCachedGroupMetadata,
+        ),
+      );
+      return waMsg.key;
     });
-    if (!waMsg.message?.stickerMessage || !waMsg.key?.id) {
-      throw new Error('Falha ao montar a mensagem da figurinha.');
-    }
 
-    waMsg.message.stickerMessage.isAnimated = isAnimated;
-    waMsg.message.stickerMessage.width = 512;
-    waMsg.message.stickerMessage.height = 512;
-    waMsg.message.stickerMessage.stickerSentTs = Date.now();
-    waMsg.message.stickerMessage.isAvatar = false;
-    waMsg.message.stickerMessage.isAiSticker = false;
-    waMsg.message.stickerMessage.isLottie = false;
-
-    this.rememberBotMessage(waMsg.key.id, waMsg.message);
-    await this.enqueueGroupSend(jid, () =>
-      relayWithAckAndTimeout(
-        sock,
-        jid,
-        waMsg.message!,
-        waMsg.key.id!,
-        SEND_MESSAGE_TIMEOUT_MS,
-        'Tempo esgotado ao enviar a figurinha pelo WhatsApp.',
-        () => {
-          this.recordDiagnostic(
-            'warn',
-            'send',
-            'Figurinha entregue ao WhatsApp com lentidão ao salvar chaves locais.',
-          );
-        },
-      ),
-    );
     if (job) {
       job.stickerDelivered = true;
     }
-    this.recordOutgoingChatAnchor(waMsg.key);
+    this.recordOutgoingChatAnchor(sentKey);
     this.markSendSuccess();
   }
 
@@ -5430,49 +5788,60 @@ class WhatsAppBotManager extends EventEmitter {
     }
 
     // 2) Assemble full WAMessage (preserving quoted contextInfo) and mark with field 134 sound wrapper
-    const waMsg = generateWAMessageFromContent(jid, visual, {
-      userJid: sock.user.id,
-      quoted: quotedMsg,
-    });
-    const content = waMsg.message as MarkedSoundMessage | null | undefined;
-    if (!content?.stickerMessage || !waMsg.key?.id) {
-      throw new Error('Falha ao montar a mensagem da figurinha com som.');
-    }
-
-    content.stickerMessage.isAnimated = true;
-    content.stickerMessage.width = 512;
-    content.stickerMessage.height = 512;
-    content.stickerMessage.stickerSentTs = Date.now();
-    content.stickerMessage.isAvatar = false;
-    content.stickerMessage.isAiSticker = false;
-    content.stickerMessage.isLottie = false;
-
-    content[SOUND_STICKER_WRAPPER] = buildSoundStickerWrapper(content.stickerMessage, audioMessage);
-
+    const safeQuoted = buildSafeQuotedMessage(quotedMsg);
+    const selfId = sock.user.id;
     const unregister = registerPendingSoundSticker(webpBuffer, audioMessage);
-    this.rememberBotMessage(waMsg.key.id, content);
     try {
-      await this.enqueueGroupSend(jid, () =>
-        relayWithAckAndTimeout(
-          sock,
-          jid,
-          content,
-          waMsg.key.id!,
-          SEND_MESSAGE_TIMEOUT_MS,
-          'Tempo esgotado ao entregar a figurinha com som no WhatsApp.',
-          () => {
-            this.recordDiagnostic(
-              'warn',
-              'send',
-              'Figurinha com som confirmada pelo WhatsApp com lentidão ao salvar chaves locais.',
-            );
-          },
-        ),
-      );
+      const sentKey = await this.sendWithGroupRecovery(sock, jid, async (opts) => {
+        const waMsg = generateWAMessageFromContent(jid, visual, {
+          userJid: opts.userJid || selfId,
+          quoted: safeQuoted,
+          ephemeralExpiration: opts.ephemeralExpiration,
+          messageId: generateMessageIDV2(selfId),
+        });
+        const content = waMsg.message as MarkedSoundMessage | null | undefined;
+        if (!content?.stickerMessage || !waMsg.key?.id) {
+          throw new Error('Falha ao montar a mensagem da figurinha com som.');
+        }
+
+        content.stickerMessage.isAnimated = true;
+        content.stickerMessage.width = 512;
+        content.stickerMessage.height = 512;
+        content.stickerMessage.stickerSentTs = Date.now();
+        content.stickerMessage.isAvatar = false;
+        content.stickerMessage.isAiSticker = false;
+        content.stickerMessage.isLottie = false;
+
+        content[SOUND_STICKER_WRAPPER] = buildSoundStickerWrapper(
+          content.stickerMessage,
+          audioMessage,
+        );
+
+        this.rememberBotMessage(waMsg.key.id, content);
+        await this.enqueueGroupSend(jid, () =>
+          relayWithAckAndTimeout(
+            sock,
+            jid,
+            content,
+            waMsg.key.id!,
+            SEND_MESSAGE_TIMEOUT_MS,
+            'Tempo esgotado ao entregar a figurinha com som no WhatsApp.',
+            () => {
+              this.recordDiagnostic(
+                'warn',
+                'send',
+                'Figurinha com som confirmada pelo WhatsApp com lentidão ao salvar chaves locais.',
+              );
+            },
+            opts.useCachedGroupMetadata,
+          ),
+        );
+        return waMsg.key;
+      });
       if (job) {
         job.stickerDelivered = true;
       }
-      this.recordOutgoingChatAnchor(waMsg.key);
+      this.recordOutgoingChatAnchor(sentKey);
       this.markSendSuccess();
     } finally {
       unregister();
